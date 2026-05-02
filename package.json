@@ -1,0 +1,18 @@
+{
+  "name": "video-moderation-system",
+  "version": "1.0.0",
+  "description": "WebAssembly和边缘计算的实时视频内容审核系统",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node server/index.js"
+  },
+  "keywords": ["webassembly", "edge-computing", "video-moderation", "tensorflow"],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "express": "^4.18.2",
+    "cors": "^2.8.5",
+    "multer": "^1.4.5-lts.1"
+  }
+}
