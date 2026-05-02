@@ -1,182 +1,336 @@
 class CloudService {
-    static apiBaseUrl = '/api';
+    static httpClient = null;
+    static authManager = null;
+    static loadingManager = null;
     static isInitialized = false;
     
     static init() {
-        // 初始化云端服务配置
+        if (this.isInitialized) {
+            return;
+        }
+        
+        this.authManager = new AuthManager(AppConfig.auth);
+        this.loadingManager = new LoadingManager();
+        
+        this.httpClient = new HttpClient({
+            cacheManager: new CacheManager(AppConfig.cache),
+            authManager: this.authManager,
+            loadingManager: this.loadingManager,
+            ...AppConfig.api
+        });
+        
         this.isInitialized = true;
-        console.log('云端服务已初始化');
+        console.log('[CloudService] 云端服务已初始化');
     }
     
-    static async uploadSuspiciousContent(imageBlob, metadata) {
+    static getHttpClient() {
+        if (!this.isInitialized) {
+            this.init();
+        }
+        return this.httpClient;
+    }
+    
+    static getAuthManager() {
+        if (!this.isInitialized) {
+            this.init();
+        }
+        return this.authManager;
+    }
+    
+    static getLoadingManager() {
+        if (!this.isInitialized) {
+            this.init();
+        }
+        return this.loadingManager;
+    }
+    
+    static async uploadSuspiciousContent(imageBlob, metadata, options = {}) {
+        this.ensureInitialized();
+        
+        const formData = new FormData();
+        formData.append('image', imageBlob, `suspicious-frame-${Date.now()}.jpg`);
+        formData.append('metadata', JSON.stringify(metadata));
+        
         try {
-            const formData = new FormData();
-            formData.append('image', imageBlob, 'suspicious-frame.jpg');
-            formData.append('metadata', JSON.stringify(metadata));
+            console.log('[CloudService] 上传可疑内容:', metadata);
             
-            const response = await fetch(`${this.apiBaseUrl}/upload`, {
-                method: 'POST',
-                body: formData
-            });
+            const result = await this.httpClient.upload(
+                AppConfig.endpoints.upload,
+                formData,
+                {
+                    loadingMessage: '正在上传可疑内容...',
+                    showLoading: options.showLoading !== false,
+                    showErrorToast: options.showErrorToast !== false,
+                    requireAuth: options.requireAuth !== false,
+                    ...options
+                }
+            );
             
-            if (!response.ok) {
-                throw new Error(`HTTP error! status: ${response.status}`);
-            }
-            
-            const result = await response.json();
-            console.log('云端上传成功:', result);
+            console.log('[CloudService] 可疑内容上传成功:', result);
             return result;
             
         } catch (error) {
-            console.error('云端上传失败:', error);
+            console.error('[CloudService] 可疑内容上传失败:', error);
             
-            // 如果是本地开发环境，模拟云端响应
-            if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
-                console.log('使用模拟云端响应（本地开发模式）');
-                return this.simulateCloudResponse(metadata);
+            if (AppConfig.mock.enabled && this.isLocalDevelopment()) {
+                console.log('[CloudService] 使用模拟云端响应（开发模式）');
+                return await this.getMockUploadResponse(metadata);
             }
             
             throw error;
         }
     }
     
-    static simulateCloudResponse(metadata) {
-        // 模拟云端二次审核的响应
-        // 在实际应用中，这应该由真正的云端服务返回
+    static async getAnalysisHistory(startDate, endDate, options = {}) {
+        this.ensureInitialized();
         
-        // 模拟处理延迟
-        const delay = 100 + Math.random() * 500;
+        const params = {};
+        if (startDate) params.startDate = startDate;
+        if (endDate) params.endDate = endDate;
         
-        return new Promise((resolve) => {
-            setTimeout(() => {
-                // 模拟云端审核结果
-                // 90%的概率确认可疑，10%的概率误报
-                const confirmedSuspicious = Math.random() < 0.9;
-                
-                const response = {
-                    success: true,
-                    message: '云端二次审核完成',
-                    metadata: metadata,
-                    cloudAnalysis: {
-                        confirmedSuspicious: confirmedSuspicious,
-                        confidence: confirmedSuspicious ? 
-                            (0.85 + Math.random() * 0.14) : // 85%-99%置信度
-                            (0.3 + Math.random() * 0.3),     // 30%-60%置信度
-                        riskLevel: confirmedSuspicious ? 
-                            this.getRiskLevel(metadata.categories) : 'low',
-                        recommendedAction: confirmedSuspicious ? 
-                            this.getRecommendedAction(metadata.categories) : 'no_action',
-                        categories: metadata.categories,
-                        reviewTimestamp: new Date().toISOString(),
-                        reviewId: 'review-' + Math.random().toString(36).substr(2, 9)
-                    }
-                };
-                
-                // 记录模拟的云端响应
-                console.log('模拟云端审核结果:', response.cloudAnalysis);
-                
-                resolve(response);
-            }, delay);
-        });
-    }
-    
-    static getRiskLevel(categories) {
-        // 根据可疑类别确定风险级别
-        if (!categories || categories.length === 0) {
-            return 'low';
-        }
-        
-        const highRiskCategories = [
-            'weapon', 'gun', 'firearm', 'explosive', 'bomb',
-            'violence', 'blood', 'gore',
-            'suicide', 'self-harm',
-            'hate', 'racist', 'extremist'
-        ];
-        
-        const mediumRiskCategories = [
-            'nudity', 'sexual', 'adult',
-            'drug', 'cocaine', 'heroine', 'marijuana',
-            'theft', 'robbery', 'burglary',
-            'animal_cruelty',
-            'fake_document', 'forgery'
-        ];
-        
-        const lowRiskCategories = [
-            'alcohol', 'beer', 'wine', 'liquor',
-            'smoking', 'cigarette', 'tobacco'
-        ];
-        
-        for (const category of categories) {
-            const lowerCategory = category.toLowerCase();
-            
-            if (highRiskCategories.some(high => lowerCategory.includes(high))) {
-                return 'high';
-            }
-            
-            if (mediumRiskCategories.some(medium => lowerCategory.includes(medium))) {
-                return 'medium';
-            }
-            
-            if (lowRiskCategories.some(low => lowerCategory.includes(low))) {
-                return 'low';
-            }
-        }
-        
-        return 'medium'; // 默认中等风险
-    }
-    
-    static getRecommendedAction(categories) {
-        // 根据可疑类别推荐操作
-        const riskLevel = this.getRiskLevel(categories);
-        
-        switch (riskLevel) {
-            case 'high':
-                return 'immediate_review';
-            case 'medium':
-                return 'priority_review';
-            case 'low':
-                return 'standard_review';
-            default:
-                return 'review';
-        }
-    }
-    
-    static async getAnalysisHistory(startDate, endDate) {
-        // 获取分析历史记录
         try {
-            const params = new URLSearchParams();
-            if (startDate) params.append('startDate', startDate);
-            if (endDate) params.append('endDate', endDate);
+            console.log('[CloudService] 获取分析历史:', params);
             
-            const response = await fetch(
-                `${this.apiBaseUrl}/history?${params.toString()}`,
-                { method: 'GET' }
+            const result = await this.httpClient.get(
+                AppConfig.endpoints.history,
+                {
+                    params,
+                    loadingMessage: '正在加载历史记录...',
+                    showLoading: options.showLoading !== false,
+                    showErrorToast: options.showErrorToast !== false,
+                    requireAuth: options.requireAuth !== false,
+                    skipCache: options.skipCache,
+                    cacheTTL: options.cacheTTL,
+                    ...options
+                }
             );
             
-            if (!response.ok) {
-                throw new Error(`HTTP error! status: ${response.status}`);
-            }
-            
-            return await response.json();
+            console.log('[CloudService] 分析历史获取成功');
+            return result;
             
         } catch (error) {
-            console.error('获取分析历史失败:', error);
+            console.error('[CloudService] 获取分析历史失败:', error);
             
-            // 本地开发模式下返回模拟数据
-            if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
-                return this.simulateHistory();
+            if (AppConfig.mock.enabled && this.isLocalDevelopment()) {
+                console.log('[CloudService] 使用模拟历史数据（开发模式）');
+                return await this.getMockHistoryResponse();
             }
             
             throw error;
         }
     }
     
-    static simulateHistory() {
-        // 模拟历史记录数据
+    static async getStatistics(options = {}) {
+        this.ensureInitialized();
+        
+        try {
+            console.log('[CloudService] 获取统计数据');
+            
+            const result = await this.httpClient.get(
+                AppConfig.endpoints.statistics,
+                {
+                    loadingMessage: '正在加载统计数据...',
+                    showLoading: options.showLoading !== false,
+                    showErrorToast: options.showErrorToast !== false,
+                    requireAuth: options.requireAuth !== false,
+                    skipCache: options.skipCache,
+                    cacheTTL: options.cacheTTL || 60000,
+                    ...options
+                }
+            );
+            
+            console.log('[CloudService] 统计数据获取成功');
+            return result;
+            
+        } catch (error) {
+            console.error('[CloudService] 获取统计数据失败:', error);
+            
+            if (AppConfig.mock.enabled && this.isLocalDevelopment()) {
+                console.log('[CloudService] 使用模拟统计数据（开发模式）');
+                return await this.getMockStatisticsResponse();
+            }
+            
+            throw error;
+        }
+    }
+    
+    static async submitReview(reviewId, decision, reviewerNotes = '', options = {}) {
+        this.ensureInitialized();
+        
+        if (!reviewId) {
+            throw ErrorConfig.createCustomError(
+                'VALIDATION_ERROR',
+                '审核ID不能为空',
+                'Missing reviewId parameter',
+                false,
+                'info'
+            );
+        }
+        
+        const validDecisions = ['approve', 'reject', 'flag', 'escalate'];
+        if (!validDecisions.includes(decision)) {
+            throw ErrorConfig.createCustomError(
+                'VALIDATION_ERROR',
+                `无效的审核决策。有效选项: ${validDecisions.join(', ')}`,
+                `Invalid decision: ${decision}`,
+                false,
+                'info'
+            );
+        }
+        
+        try {
+            console.log('[CloudService] 提交审核结果:', { reviewId, decision });
+            
+            const result = await this.httpClient.post(
+                AppConfig.endpoints.review,
+                {
+                    reviewId,
+                    decision,
+                    reviewerNotes,
+                    timestamp: new Date().toISOString()
+                },
+                {
+                    loadingMessage: '正在提交审核结果...',
+                    showLoading: options.showLoading !== false,
+                    showErrorToast: options.showErrorToast !== false,
+                    requireAuth: options.requireAuth !== false,
+                    ...options
+                }
+            );
+            
+            console.log('[CloudService] 审核结果提交成功:', result);
+            return result;
+            
+        } catch (error) {
+            console.error('[CloudService] 提交审核结果失败:', error);
+            throw error;
+        }
+    }
+    
+    static async login(credentials, options = {}) {
+        this.ensureInitialized();
+        
+        if (!credentials || !credentials.username || !credentials.password) {
+            throw ErrorConfig.createCustomError(
+                'VALIDATION_ERROR',
+                '用户名和密码不能为空',
+                'Missing credentials',
+                false,
+                'info'
+            );
+        }
+        
+        try {
+            console.log('[CloudService] 用户登录:', credentials.username);
+            
+            const result = await this.authManager.login(credentials);
+            
+            this.loadingManager.showSuccess('登录成功');
+            console.log('[CloudService] 登录成功');
+            
+            return result;
+            
+        } catch (error) {
+            console.error('[CloudService] 登录失败:', error);
+            this.loadingManager.showError(error.userMessage || '登录失败');
+            throw error;
+        }
+    }
+    
+    static async logout(options = {}) {
+        this.ensureInitialized();
+        
+        try {
+            console.log('[CloudService] 用户登出');
+            
+            const result = await this.authManager.logout();
+            
+            this.httpClient.clearCache();
+            this.loadingManager.showSuccess('已退出登录');
+            
+            console.log('[CloudService] 登出成功');
+            return result;
+            
+        } catch (error) {
+            console.error('[CloudService] 登出失败:', error);
+            throw error;
+        }
+    }
+    
+    static isAuthenticated() {
+        this.ensureInitialized();
+        return this.authManager.isAuthenticated();
+    }
+    
+    static cancelAllRequests() {
+        if (this.httpClient) {
+            this.httpClient.cancelAllRequests();
+            console.log('[CloudService] 所有请求已取消');
+        }
+    }
+    
+    static invalidateCache(pattern) {
+        if (this.httpClient) {
+            this.httpClient.invalidateCache(pattern);
+            console.log(`[CloudService] 缓存已失效 (pattern: ${pattern})`);
+        }
+    }
+    
+    static clearCache() {
+        if (this.httpClient) {
+            this.httpClient.clearCache();
+            console.log('[CloudService] 缓存已清空');
+        }
+    }
+    
+    static ensureInitialized() {
+        if (!this.isInitialized) {
+            this.init();
+        }
+    }
+    
+    static isLocalDevelopment() {
+        const hostname = window.location.hostname;
+        return AppConfig.mock.localDomains.includes(hostname);
+    }
+    
+    static async getMockUploadResponse(metadata) {
+        await this.simulateNetworkDelay();
+        
+        const mockConfig = AppConfig.mock;
+        const confirmedSuspicious = Math.random() < mockConfig.confirmationRate;
+        
+        const accuracyRange = confirmedSuspicious ? 
+            mockConfig.accuracyRange.high : 
+            mockConfig.accuracyRange.low;
+        
+        const confidence = accuracyRange.min + Math.random() * (accuracyRange.max - accuracyRange.min);
+        
+        return {
+            success: true,
+            message: '云端二次审核完成（模拟）',
+            uploadInfo: {
+                id: `mock-${Date.now()}`,
+                filename: `mock-frame-${Date.now()}.jpg`,
+                cloudAnalysis: {
+                    confirmedSuspicious: confirmedSuspicious,
+                    confidence: confidence,
+                    riskLevel: confirmedSuspicious ? 'medium' : 'low',
+                    recommendedAction: confirmedSuspicious ? 'priority_review' : 'no_action',
+                    categories: metadata.categories || [],
+                    reviewTimestamp: new Date().toISOString(),
+                    reviewId: `mock-review-${Date.now()}`
+                }
+            }
+        };
+    }
+    
+    static async getMockHistoryResponse() {
+        await this.simulateNetworkDelay();
+        
         const history = [];
         const now = Date.now();
         
-        // 生成过去7天的模拟数据
         for (let i = 0; i < 7; i++) {
             const date = new Date(now - i * 24 * 60 * 60 * 1000);
             const dateStr = date.toISOString().split('T')[0];
@@ -186,9 +340,9 @@ class CloudService {
             
             history.push({
                 date: dateStr,
-                totalAnalyses: totalAnalyses,
+                totalAnalyses,
                 safeCount: totalAnalyses - suspiciousCount,
-                suspiciousCount: suspiciousCount,
+                suspiciousCount,
                 confirmedCount: Math.floor(suspiciousCount * (0.7 + Math.random() * 0.25)),
                 falsePositiveCount: suspiciousCount - Math.floor(suspiciousCount * (0.7 + Math.random() * 0.25)),
                 bandwidthSaved: (Math.random() * 500).toFixed(2)
@@ -198,6 +352,10 @@ class CloudService {
         return {
             success: true,
             data: history,
+            query: {
+                startDate: '未指定',
+                endDate: '未指定'
+            },
             summary: {
                 totalPeriod: 7,
                 totalAnalyses: history.reduce((sum, day) => sum + day.totalAnalyses, 0),
@@ -208,33 +366,9 @@ class CloudService {
         };
     }
     
-    static async getStatistics() {
-        // 获取统计数据
-        try {
-            const response = await fetch(`${this.apiBaseUrl}/statistics`, {
-                method: 'GET'
-            });
-            
-            if (!response.ok) {
-                throw new Error(`HTTP error! status: ${response.status}`);
-            }
-            
-            return await response.json();
-            
-        } catch (error) {
-            console.error('获取统计数据失败:', error);
-            
-            // 本地开发模式下返回模拟数据
-            if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
-                return this.simulateStatistics();
-            }
-            
-            throw error;
-        }
-    }
-    
-    static simulateStatistics() {
-        // 模拟统计数据
+    static async getMockStatisticsResponse() {
+        await this.simulateNetworkDelay();
+        
         return {
             success: true,
             data: {
@@ -243,47 +377,51 @@ class CloudService {
                 suspiciousFramesDetected: Math.floor(Math.random() * 5000) + 500,
                 confirmedByCloud: Math.floor(Math.random() * 3000) + 300,
                 falsePositives: Math.floor(Math.random() * 500) + 50,
-                averageProcessingTime: (15 + Math.random() * 10).toFixed(1), // 毫秒
-                bandwidthSaved: (Math.random() * 10000).toFixed(2), // MB
+                averageProcessingTime: (15 + Math.random() * 10).toFixed(1),
+                bandwidthSaved: (Math.random() * 10000).toFixed(2),
                 cloudUploads: Math.floor(Math.random() * 1000) + 100
             },
             performanceMetrics: {
-                localAnalysisSpeed: (25 + Math.random() * 15).toFixed(1), // FPS
-                cloudResponseTime: (200 + Math.random() * 300).toFixed(0), // 毫秒
-                modelAccuracy: (92 + Math.random() * 5).toFixed(1), // 百分比
-                falsePositiveRate: (3 + Math.random() * 2).toFixed(1) // 百分比
+                localAnalysisSpeed: (25 + Math.random() * 15).toFixed(1),
+                cloudResponseTime: (200 + Math.random() * 300).toFixed(0),
+                modelAccuracy: (92 + Math.random() * 5).toFixed(1),
+                falsePositiveRate: (3 + Math.random() * 2).toFixed(1)
             }
         };
     }
     
-    static async submitReview(reviewId, decision, reviewerNotes = '') {
-        // 提交人工审核结果
-        try {
-            const response = await fetch(`${this.apiBaseUrl}/review`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    reviewId: reviewId,
-                    decision: decision,
-                    reviewerNotes: reviewerNotes,
-                    timestamp: new Date().toISOString()
-                })
-            });
-            
-            if (!response.ok) {
-                throw new Error(`HTTP error! status: ${response.status}`);
-            }
-            
-            return await response.json();
-            
-        } catch (error) {
-            console.error('提交审核结果失败:', error);
-            throw error;
-        }
+    static async simulateNetworkDelay() {
+        const mockConfig = AppConfig.mock;
+        const delay = mockConfig.responseDelay.min + 
+            Math.random() * (mockConfig.responseDelay.max - mockConfig.responseDelay.min);
+        
+        return new Promise(resolve => setTimeout(resolve, delay));
+    }
+    
+    static showToast(message, type = 'info', duration = 3000) {
+        this.ensureInitialized();
+        return this.loadingManager.showToast(message, type, duration);
+    }
+    
+    static showSuccess(message) {
+        this.ensureInitialized();
+        return this.loadingManager.showSuccess(message);
+    }
+    
+    static showError(message) {
+        this.ensureInitialized();
+        return this.loadingManager.showError(message);
+    }
+    
+    static showWarning(message) {
+        this.ensureInitialized();
+        return this.loadingManager.showWarning(message);
+    }
+    
+    static showInfo(message) {
+        this.ensureInitialized();
+        return this.loadingManager.showInfo(message);
     }
 }
 
-// 导出CloudService类
 window.CloudService = CloudService;

@@ -4,91 +4,174 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 
+const ServerConfig = require('./config/server-config');
+const { logger } = require('./core/logger');
+const ErrorHandler = require('./core/error-handler');
+const { rateLimiter } = require('./core/rate-limiter');
+const { authService } = require('./core/auth-service');
+const { riskAssessmentService } = require('./core/risk-assessment');
+
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = ServerConfig.server.port;
+const ENV = ServerConfig.server.env;
 
-// 中间件
-app.use(cors());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-
-// 静态文件服务
-app.use(express.static(path.join(__dirname, '../public')));
-
-// 确保uploads目录存在
-const uploadsDir = path.join(__dirname, '../uploads');
-if (!fs.existsSync(uploadsDir)) {
-    fs.mkdirSync(uploadsDir, { recursive: true });
+if (!fs.existsSync(ServerConfig.upload.dest)) {
+    fs.mkdirSync(ServerConfig.upload.dest, { recursive: true });
+    logger.info('Uploads directory created', { path: ServerConfig.upload.dest });
 }
 
-// 配置multer用于文件上传
-const storage = multer.diskStorage({
-    destination: (req, file, cb) => {
-        cb(null, uploadsDir);
-    },
-    filename: (req, file, cb) => {
-        // 使用时间戳和随机数生成唯一文件名
-        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-        const ext = path.extname(file.originalname);
-        cb(null, `frame-${uniqueSuffix}${ext}`);
-    }
-});
+app.use(logger.request.bind(logger));
 
-const upload = multer({ 
-    storage: storage,
+if (ServerConfig.cors.enabled) {
+    app.use(cors({
+        origin: ServerConfig.cors.origin,
+        credentials: ServerConfig.cors.credentials,
+        methods: ServerConfig.cors.methods,
+        allowedHeaders: ServerConfig.cors.allowedHeaders
+    }));
+    logger.info('CORS middleware configured');
+}
+
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+app.use(express.static(path.join(__dirname, '../public')));
+
+if (ServerConfig.rateLimit.enabled) {
+    app.use(rateLimiter.middleware());
+    logger.info('Rate limiting enabled', {
+        windowMs: ServerConfig.rateLimit.windowMs,
+        maxRequests: ServerConfig.rateLimit.maxRequests
+    });
+}
+
+const upload = multer({
+    storage: multer.diskStorage({
+        destination: (req, file, cb) => {
+            cb(null, ServerConfig.upload.dest);
+        },
+        filename: (req, file, cb) => {
+            const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1E9)}`;
+            const ext = path.extname(file.originalname);
+            cb(null, `frame-${uniqueSuffix}${ext}`);
+        }
+    }),
     limits: {
-        fileSize: 5 * 1024 * 1024 // 5MB限制
+        fileSize: ServerConfig.upload.maxSize
     },
     fileFilter: (req, file, cb) => {
-        // 只允许图片文件
-        const allowedTypes = /jpeg|jpg|png|gif/;
-        const extname = allowedTypes.test(path.extname(file.originalname).toLowerCase());
-        const mimetype = allowedTypes.test(file.mimetype);
+        const allowedTypes = ServerConfig.upload.allowedTypes;
+        const allowedExtensions = ServerConfig.upload.allowedExtensions;
         
-        if (mimetype && extname) {
-            return cb(null, true);
+        const mimetypeAllowed = allowedTypes.includes(file.mimetype);
+        const extnameAllowed = allowedExtensions.includes(
+            path.extname(file.originalname).toLowerCase()
+        );
+        
+        if (mimetypeAllowed || extnameAllowed) {
+            cb(null, true);
         } else {
-            cb(new Error('只允许上传图片文件'));
+            cb(ErrorHandler.createUploadError(
+                '不支持的文件格式。只允许上传: JPG, PNG, GIF',
+                400,
+                {
+                    allowedTypes,
+                    allowedExtensions,
+                    receivedType: file.mimetype,
+                    receivedExtension: path.extname(file.originalname)
+                }
+            ));
         }
     }
 });
 
-// 内存存储，用于临时文件
-const memoryStorage = multer.memoryStorage();
-const memoryUpload = multer({ storage: memoryStorage });
+const apiRouter = express.Router();
 
-// API路由
-
-// 健康检查
-app.get('/api/health', (req, res) => {
+apiRouter.get('/health', ErrorHandler.wrapAsync(async (req, res) => {
     res.json({
-        status: 'ok',
-        timestamp: new Date().toISOString(),
-        uptime: process.uptime()
+        success: true,
+        data: {
+            status: 'ok',
+            timestamp: new Date().toISOString(),
+            uptime: process.uptime(),
+            environment: ENV,
+            version: '1.0.0'
+        }
     });
-});
+}));
 
-// 上传可疑内容
-app.post('/api/upload', upload.single('image'), (req, res) => {
-    try {
-        const metadata = req.body.metadata ? JSON.parse(req.body.metadata) : {};
+apiRouter.get('/risk-categories', ErrorHandler.wrapAsync(async (req, res) => {
+    const categories = riskAssessmentService.getRiskCategories();
+    const definitions = riskAssessmentService.getRiskLevelDefinitions();
+    
+    res.json({
+        success: true,
+        data: {
+            categories,
+            definitions
+        }
+    });
+}));
+
+apiRouter.post('/upload', 
+    authService.optional(),
+    upload.single('image'),
+    ErrorHandler.wrapAsync(async (req, res) => {
+        logger.info('处理上传请求', {
+            requestId: req.requestId,
+            user: req.user?.username,
+            hasFile: !!req.file,
+            hasMetadata: !!req.body.metadata
+        });
         
-        // 模拟云端二次审核
-        const analysisResult = simulateCloudAnalysis(metadata);
+        if (!req.file) {
+            throw ErrorHandler.createUploadError('缺少上传文件', 400);
+        }
         
-        // 记录上传信息
+        let metadata = {};
+        try {
+            if (req.body.metadata) {
+                metadata = typeof req.body.metadata === 'string' ? 
+                    JSON.parse(req.body.metadata) : req.body.metadata;
+            }
+        } catch (error) {
+            throw ErrorHandler.createValidationError(
+                '元数据格式无效',
+                { parseError: error.message }
+            );
+        }
+        
+        const validation = riskAssessmentService.validateUpload(req.file, metadata);
+        if (!validation.valid) {
+            throw ErrorHandler.createValidationError(
+                validation.errors.join('; '),
+                { errors: validation.errors }
+            );
+        }
+        
+        await riskAssessmentService.simulateDelay();
+        
+        const cloudAnalysis = riskAssessmentService.performCloudAnalysis(metadata);
+        
         const uploadInfo = {
             id: Date.now().toString(),
-            filename: req.file ? req.file.filename : 'no-file',
-            originalName: req.file ? req.file.originalname : 'no-name',
-            size: req.file ? req.file.size : 0,
+            requestId: req.requestId,
+            filename: req.file.filename,
+            originalName: req.file.originalname,
+            size: req.file.size,
+            mimetype: req.file.mimetype,
             metadata: metadata,
-            cloudAnalysis: analysisResult,
+            cloudAnalysis: cloudAnalysis,
+            uploadedBy: req.user?.username || 'anonymous',
             uploadTime: new Date().toISOString()
         };
         
-        // 在实际应用中，这里应该保存到数据库
-        console.log('收到可疑内容上传:', uploadInfo);
+        logger.info('上传处理完成', {
+            requestId: req.requestId,
+            uploadId: uploadInfo.id,
+            confirmedSuspicious: cloudAnalysis.confirmedSuspicious,
+            riskLevel: cloudAnalysis.riskLevel
+        });
         
         res.json({
             success: true,
@@ -96,298 +179,331 @@ app.post('/api/upload', upload.single('image'), (req, res) => {
             uploadInfo: {
                 id: uploadInfo.id,
                 filename: uploadInfo.filename,
-                cloudAnalysis: analysisResult
+                cloudAnalysis: {
+                    analysisId: cloudAnalysis.analysisId,
+                    reviewId: cloudAnalysis.reviewId,
+                    confirmedSuspicious: cloudAnalysis.confirmedSuspicious,
+                    confidence: cloudAnalysis.confidence,
+                    riskLevel: cloudAnalysis.riskLevel,
+                    recommendedAction: cloudAnalysis.recommendedAction,
+                    matchedCategories: cloudAnalysis.matchedCategories,
+                    autoEscalate: cloudAnalysis.autoEscalate,
+                    reviewTimestamp: cloudAnalysis.reviewTimestamp
+                }
             }
         });
-        
-    } catch (error) {
-        console.error('上传处理失败:', error);
-        res.status(500).json({
-            success: false,
-            message: '上传处理失败',
-            error: error.message
-        });
-    }
-});
+    })
+);
 
-// 获取分析历史
-app.get('/api/history', (req, res) => {
-    try {
-        const startDate = req.query.startDate;
-        const endDate = req.query.endDate;
+apiRouter.get('/history', 
+    authService.middleware({ required: false }),
+    ErrorHandler.wrapAsync(async (req, res) => {
+        const { startDate, endDate, days = '7' } = req.query;
         
-        // 模拟历史数据
-        const history = generateMockHistory(startDate, endDate);
+        logger.info('获取历史记录', {
+            requestId: req.requestId,
+            user: req.user?.username,
+            startDate,
+            endDate,
+            days
+        });
+        
+        await riskAssessmentService.simulateDelay();
+        
+        const historyData = riskAssessmentService.generateHistoryData(parseInt(days, 10));
         
         res.json({
             success: true,
-            data: history,
+            data: historyData.data,
             query: {
                 startDate: startDate || '未指定',
-                endDate: endDate || '未指定'
-            }
+                endDate: endDate || '未指定',
+                days: parseInt(days, 10)
+            },
+            summary: historyData.summary
+        });
+    })
+);
+
+apiRouter.get('/statistics', 
+    authService.middleware({ required: false }),
+    ErrorHandler.wrapAsync(async (req, res) => {
+        logger.info('获取统计数据', {
+            requestId: req.requestId,
+            user: req.user?.username
         });
         
-    } catch (error) {
-        console.error('获取历史记录失败:', error);
-        res.status(500).json({
-            success: false,
-            message: '获取历史记录失败',
-            error: error.message
-        });
-    }
-});
-
-// 获取统计数据
-app.get('/api/statistics', (req, res) => {
-    try {
-        const statistics = generateMockStatistics();
+        await riskAssessmentService.simulateDelay();
+        
+        const statistics = riskAssessmentService.generateStatistics();
         
         res.json({
             success: true,
-            data: statistics.data,
+            data: {
+                totalVideosProcessed: statistics.totalVideosProcessed,
+                totalFramesAnalyzed: statistics.totalFramesAnalyzed,
+                suspiciousFramesDetected: statistics.suspiciousFramesDetected,
+                confirmedByCloud: statistics.confirmedByCloud,
+                falsePositives: statistics.falsePositives,
+                averageProcessingTime: statistics.averageProcessingTime,
+                bandwidthSaved: statistics.bandwidthSaved,
+                cloudUploads: statistics.cloudUploads
+            },
             performanceMetrics: statistics.performanceMetrics
         });
-        
-    } catch (error) {
-        console.error('获取统计数据失败:', error);
-        res.status(500).json({
-            success: false,
-            message: '获取统计数据失败',
-            error: error.message
-        });
-    }
-});
+    })
+);
 
-// 提交审核结果
-app.post('/api/review', (req, res) => {
-    try {
+apiRouter.post('/review', 
+    authService.middleware({ required: true, permissions: ['write'] }),
+    ErrorHandler.wrapAsync(async (req, res) => {
         const { reviewId, decision, reviewerNotes } = req.body;
         
-        if (!reviewId || !decision) {
-            return res.status(400).json({
-                success: false,
-                message: '缺少必要参数: reviewId 或 decision'
-            });
+        logger.info('提交审核结果', {
+            requestId: req.requestId,
+            user: req.user?.username,
+            reviewId,
+            decision
+        });
+        
+        const validation = riskAssessmentService.validateReviewSubmission({
+            reviewId,
+            decision
+        });
+        
+        if (!validation.valid) {
+            throw ErrorHandler.createValidationError(
+                validation.errors.join('; '),
+                { errors: validation.errors }
+            );
         }
         
-        // 验证决策类型
-        const validDecisions = ['approve', 'reject', 'flag', 'escalate'];
-        if (!validDecisions.includes(decision)) {
-            return res.status(400).json({
-                success: false,
-                message: `无效的决策类型。有效类型: ${validDecisions.join(', ')}`
-            });
-        }
+        await riskAssessmentService.simulateDelay();
         
-        // 模拟保存审核结果
         const reviewResult = {
-            reviewId: reviewId,
-            decision: decision,
+            reviewId,
+            decision,
             reviewerNotes: reviewerNotes || '',
+            reviewedBy: req.user.username,
+            reviewerRole: req.user.role,
             timestamp: new Date().toISOString(),
             status: 'processed'
         };
         
-        console.log('审核结果已提交:', reviewResult);
+        logger.info('审核结果已提交', {
+            requestId: req.requestId,
+            reviewId,
+            decision,
+            reviewedBy: req.user.username
+        });
         
         res.json({
             success: true,
             message: '审核结果已成功提交',
-            reviewResult: reviewResult
+            reviewResult: {
+                reviewId: reviewResult.reviewId,
+                decision: reviewResult.decision,
+                reviewedBy: reviewResult.reviewedBy,
+                timestamp: reviewResult.timestamp,
+                status: reviewResult.status
+            }
+        });
+    })
+);
+
+const authRouter = express.Router();
+
+authRouter.post('/login', ErrorHandler.wrapAsync(async (req, res) => {
+    const { username, password } = req.body;
+    
+    logger.info('用户登录尝试', {
+        requestId: req.requestId,
+        username
+    });
+    
+    if (!username || !password) {
+        throw ErrorHandler.createValidationError('用户名和密码不能为空');
+    }
+    
+    const authResult = authService.authenticateUser(username, password);
+    
+    if (!authResult.success) {
+        throw ErrorHandler.createAuthError(
+            authResult.error || '用户名或密码错误',
+            { username }
+        );
+    }
+    
+    logger.info('用户登录成功', {
+        requestId: req.requestId,
+        username: authResult.user.username,
+        role: authResult.user.role
+    });
+    
+    res.json({
+        success: true,
+        message: '登录成功',
+        data: {
+            user: {
+                username: authResult.user.username,
+                role: authResult.user.role,
+                permissions: authResult.user.permissions
+            },
+            token: authResult.token,
+            tokenType: authResult.tokenType,
+            expiresIn: authResult.expiresIn,
+            refreshToken: authResult.refreshToken,
+            refreshTokenExpiresIn: authResult.refreshTokenExpiresIn
+        }
+    });
+}));
+
+authRouter.post('/refresh', ErrorHandler.wrapAsync(async (req, res) => {
+    const { refreshToken } = req.body;
+    
+    logger.info('刷新令牌请求', {
+        requestId: req.requestId,
+        hasRefreshToken: !!refreshToken
+    });
+    
+    if (!refreshToken) {
+        throw ErrorHandler.createValidationError('缺少刷新令牌');
+    }
+    
+    const refreshResult = authService.refreshAccessToken(refreshToken);
+    
+    if (!refreshResult.valid) {
+        throw ErrorHandler.createAuthError(
+            refreshResult.error || '刷新令牌无效或已过期',
+            { reason: 'invalid_refresh_token' }
+        );
+    }
+    
+    logger.info('令牌刷新成功', {
+        requestId: req.requestId
+    });
+    
+    res.json({
+        success: true,
+        message: '令牌刷新成功',
+        data: {
+            token: refreshResult.token,
+            tokenType: refreshResult.tokenType,
+            expiresIn: refreshResult.expiresIn
+        }
+    });
+}));
+
+authRouter.post('/logout', 
+    authService.middleware({ required: false }),
+    ErrorHandler.wrapAsync(async (req, res) => {
+        const authHeader = req.headers['authorization'];
+        const { refreshToken } = req.body;
+        
+        logger.info('用户登出', {
+            requestId: req.requestId,
+            user: req.user?.username
         });
         
-    } catch (error) {
-        console.error('提交审核结果失败:', error);
-        res.status(500).json({
-            success: false,
-            message: '提交审核结果失败',
-            error: error.message
+        if (authHeader) {
+            const parts = authHeader.split(' ');
+            if (parts.length === 2 && parts[0] === 'Bearer') {
+                authService.revokeToken(parts[1]);
+            }
+        }
+        
+        if (refreshToken) {
+            authService.revokeRefreshToken(refreshToken);
+        }
+        
+        res.json({
+            success: true,
+            message: '已成功登出'
         });
-    }
+    })
+);
+
+authRouter.get('/validate', 
+    authService.middleware({ required: true }),
+    ErrorHandler.wrapAsync(async (req, res) => {
+        res.json({
+            success: true,
+            data: {
+                valid: true,
+                user: {
+                    username: req.user.username,
+                    role: req.user.role,
+                    permissions: req.user.permissions
+                },
+                tokenPayload: req.tokenPayload
+            }
+        });
+    })
+);
+
+apiRouter.use('/auth', authRouter);
+
+app.use('/api', apiRouter);
+
+app.use(ErrorHandler.middleware);
+
+app.use(ErrorHandler.notFoundHandler);
+
+const server = app.listen(PORT, () => {
+    logger.info('========================================');
+    logger.info('  实时视频内容审核系统');
+    logger.info('========================================');
+    logger.info(`服务器已启动`);
+    logger.info(`地址: http://localhost:${PORT}`);
+    logger.info(`API: http://localhost:${PORT}/api`);
+    logger.info(`环境: ${ENV}`);
+    logger.info('========================================');
+    logger.info('功能特点:');
+    logger.info('- 浏览器端实时视频分析');
+    logger.info('- WebAssembly加速处理');
+    logger.info('- MobileNetV3机器学习模型');
+    logger.info('- 边缘计算，保护隐私');
+    logger.info('- 仅上传可疑片段到云端');
+    logger.info('========================================');
+    logger.info('安全特性:');
+    logger.info('- JWT身份认证');
+    logger.info('- 速率限制保护');
+    logger.info('- 集中式错误处理');
+    logger.info('- 请求日志追踪');
+    logger.info('========================================');
 });
 
-// 辅助函数
-
-// 模拟云端分析
-function simulateCloudAnalysis(metadata) {
-    // 90%的概率确认可疑，10%的概率误报
-    const confirmedSuspicious = Math.random() < 0.9;
-    
-    // 获取风险级别
-    const riskLevel = getRiskLevel(metadata.categories);
-    
-    return {
-        confirmedSuspicious: confirmedSuspicious,
-        confidence: confirmedSuspicious ? 
-            (0.85 + Math.random() * 0.14) : 
-            (0.3 + Math.random() * 0.3),
-        riskLevel: confirmedSuspicious ? riskLevel : 'low',
-        recommendedAction: confirmedSuspicious ? 
-            getRecommendedAction(riskLevel) : 'no_action',
-        categories: metadata.categories || [],
-        reviewTimestamp: new Date().toISOString(),
-        reviewId: 'review-' + Math.random().toString(36).substr(2, 9)
-    };
-}
-
-// 获取风险级别
-function getRiskLevel(categories) {
-    if (!categories || categories.length === 0) {
-        return 'medium';
-    }
-    
-    const highRiskCategories = [
-        'weapon', 'gun', 'firearm', 'explosive', 'bomb',
-        'violence', 'blood', 'gore',
-        'suicide', 'self-harm',
-        'hate', 'racist', 'extremist'
-    ];
-    
-    const mediumRiskCategories = [
-        'nudity', 'sexual', 'adult',
-        'drug', 'cocaine', 'heroine', 'marijuana',
-        'theft', 'robbery', 'burglary',
-        'animal_cruelty',
-        'fake_document', 'forgery'
-    ];
-    
-    for (const category of categories) {
-        const lowerCategory = category.toLowerCase();
-        
-        if (highRiskCategories.some(high => lowerCategory.includes(high))) {
-            return 'high';
-        }
-        
-        if (mediumRiskCategories.some(medium => lowerCategory.includes(medium))) {
-            return 'medium';
-        }
-    }
-    
-    return 'low';
-}
-
-// 获取推荐操作
-function getRecommendedAction(riskLevel) {
-    switch (riskLevel) {
-        case 'high':
-            return 'immediate_review';
-        case 'medium':
-            return 'priority_review';
-        case 'low':
-            return 'standard_review';
-        default:
-            return 'review';
-    }
-}
-
-// 生成模拟历史数据
-function generateMockHistory(startDate, endDate) {
-    const history = [];
-    const now = Date.now();
-    
-    // 生成过去7天的数据
-    for (let i = 0; i < 7; i++) {
-        const date = new Date(now - i * 24 * 60 * 60 * 1000);
-        const dateStr = date.toISOString().split('T')[0];
-        
-        const totalAnalyses = Math.floor(Math.random() * 100) + 10;
-        const suspiciousCount = Math.floor(totalAnalyses * (0.05 + Math.random() * 0.1));
-        
-        history.push({
-            date: dateStr,
-            totalAnalyses: totalAnalyses,
-            safeCount: totalAnalyses - suspiciousCount,
-            suspiciousCount: suspiciousCount,
-            confirmedCount: Math.floor(suspiciousCount * (0.7 + Math.random() * 0.25)),
-            falsePositiveCount: suspiciousCount - Math.floor(suspiciousCount * (0.7 + Math.random() * 0.25)),
-            bandwidthSaved: (Math.random() * 500).toFixed(2)
-        });
-    }
-    
-    return history;
-}
-
-// 生成模拟统计数据
-function generateMockStatistics() {
-    return {
-        data: {
-            totalVideosProcessed: Math.floor(Math.random() * 1000) + 500,
-            totalFramesAnalyzed: Math.floor(Math.random() * 100000) + 10000,
-            suspiciousFramesDetected: Math.floor(Math.random() * 5000) + 500,
-            confirmedByCloud: Math.floor(Math.random() * 3000) + 300,
-            falsePositives: Math.floor(Math.random() * 500) + 50,
-            averageProcessingTime: (15 + Math.random() * 10).toFixed(1),
-            bandwidthSaved: (Math.random() * 10000).toFixed(2),
-            cloudUploads: Math.floor(Math.random() * 1000) + 100
-        },
-        performanceMetrics: {
-            localAnalysisSpeed: (25 + Math.random() * 15).toFixed(1),
-            cloudResponseTime: (200 + Math.random() * 300).toFixed(0),
-            modelAccuracy: (92 + Math.random() * 5).toFixed(1),
-            falsePositiveRate: (3 + Math.random() * 2).toFixed(1)
-        }
-    };
-}
-
-// 错误处理中间件
-app.use((error, req, res, next) => {
-    console.error('服务器错误:', error);
-    
-    if (error instanceof multer.MulterError) {
-        if (error.code === 'LIMIT_FILE_SIZE') {
-            return res.status(400).json({
-                success: false,
-                message: '文件大小超过限制（最大5MB）'
-            });
-        }
-    }
-    
-    res.status(500).json({
-        success: false,
-        message: '服务器内部错误',
-        error: process.env.NODE_ENV === 'development' ? error.message : '服务器错误'
+process.on('SIGTERM', () => {
+    logger.info('收到SIGTERM信号，正在关闭服务器...');
+    server.close(() => {
+        logger.info('服务器已正常关闭');
+        process.exit(0);
     });
 });
 
-// 404处理
-app.use((req, res) => {
-    if (req.path.startsWith('/api/')) {
-        res.status(404).json({
-            success: false,
-            message: 'API端点不存在'
-        });
-    } else {
-        // 对于非API请求，返回主页（单页应用）
-        res.sendFile(path.join(__dirname, '../public/index.html'));
-    }
-});
-
-// 启动服务器
-app.listen(PORT, () => {
-    console.log(`========================================`);
-    console.log(`  实时视频内容审核系统`);
-    console.log(`========================================`);
-    console.log(`服务器已启动`);
-    console.log(`地址: http://localhost:${PORT}`);
-    console.log(`API: http://localhost:${PORT}/api`);
-    console.log(`========================================`);
-    console.log(`功能特点:`);
-    console.log(`- 浏览器端实时视频分析`);
-    console.log(`- WebAssembly加速处理`);
-    console.log(`- MobileNetV3机器学习模型`);
-    console.log(`- 边缘计算，保护隐私`);
-    console.log(`- 仅上传可疑片段到云端`);
-    console.log(`========================================`);
-});
-
-// 优雅关闭
-process.on('SIGTERM', () => {
-    console.log('收到SIGTERM信号，正在关闭服务器...');
-    process.exit(0);
-});
-
 process.on('SIGINT', () => {
-    console.log('收到SIGINT信号，正在关闭服务器...');
-    process.exit(0);
+    logger.info('收到SIGINT信号，正在关闭服务器...');
+    server.close(() => {
+        logger.info('服务器已正常关闭');
+        process.exit(0);
+    });
 });
+
+process.on('unhandledRejection', (reason, promise) => {
+    logger.error('未处理的Promise拒绝', {
+        reason: reason?.message || reason,
+        promise: promise?.toString()
+    });
+});
+
+process.on('uncaughtException', (error) => {
+    logger.error('未捕获的异常', {
+        error: error.message,
+        stack: error.stack
+    });
+    server.close(() => {
+        process.exit(1);
+    });
+});
+
+module.exports = app;
