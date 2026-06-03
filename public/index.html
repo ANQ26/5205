@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>实时视频内容审核系统</title>
+    <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+    <div class="container">
+        <header class="header">
+            <h1>实时视频内容审核系统</h1>
+            <p class="subtitle">基于WebAssembly和边缘计算的智能审核平台</p>
+            <div class="auth-status" id="authStatus">
+                <span class="auth-indicator" id="authIndicator"></span>
+                <span id="authText">未登录</span>
+                <button id="loginBtn" class="btn-auth">登录</button>
+                <button id="logoutBtn" class="btn-auth btn-auth-logout" style="display:none;">退出</button>
+            </div>
+        </header>
+
+        <!-- Login Modal -->
+        <div class="login-modal-overlay" id="loginModal">
+            <div class="login-modal">
+                <h3>用户登录</h3>
+                <p class="login-desc">登录后所有接口请求将附带身份校验信息</p>
+                <form id="loginForm">
+                    <div class="form-group">
+                        <label for="loginUsername">用户名</label>
+                        <input type="text" id="loginUsername" placeholder="请输入用户名" required>
+                    </div>
+                    <div class="form-group">
+                        <label for="loginPassword">密码</label>
+                        <input type="password" id="loginPassword" placeholder="请输入密码" required>
+                    </div>
+                    <div class="form-actions">
+                        <button type="submit" class="btn-primary">登录</button>
+                        <button type="button" class="btn-secondary" id="loginCancel">取消</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+        <main class="main-content">
+            <section class="upload-section">
+                <h2>上传视频</h2>
+                <div class="upload-area" id="uploadArea">
+                    <input type="file" id="videoInput" accept="video/*" hidden>
+                    <div class="upload-content">
+                        <div class="upload-icon">📁</div>
+                        <p>点击或拖拽视频文件到此处上传</p>
+                        <p class="upload-hint">支持MP4, WebM, MOV等格式</p>
+                    </div>
+                </div>
+            </section>
+
+            <section class="video-section">
+                <h2>视频预览与实时分析</h2>
+                <div class="video-container">
+                    <video id="videoPlayer" controls class="video-player"></video>
+                    <canvas id="analysisCanvas" class="analysis-canvas" width="640" height="480"></canvas>
+                    <div class="overlay-info" id="overlayInfo">
+                        <p>状态: <span id="analysisStatus">等待上传...</span></p>
+                        <p>置信度: <span id="confidence">0%</span></p>
+                        <p>当前帧: <span id="frameCount">0</span></p>
+                    </div>
+                </div>
+
+                <div class="controls">
+                    <button id="startAnalysis" disabled>开始分析</button>
+                    <button id="stopAnalysis" disabled>停止分析</button>
+                    <button id="exportResults" disabled>导出结果</button>
+                </div>
+            </section>
+
+            <section class="results-section">
+                <h2>检测结果</h2>
+                <div class="results-summary" id="resultsSummary">
+                    <p>分析尚未开始</p>
+                </div>
+
+                <div class="results-container">
+                    <div class="safe-content" id="safeContent">
+                        <h3>安全内容</h3>
+                        <div id="safeList" class="content-list">
+                            <p>无</p>
+                        </div>
+                    </div>
+
+                    <div class="suspicious-content" id="suspiciousContent">
+                        <h3>可疑内容 (需云端二次审核)</h3>
+                        <div id="suspiciousList" class="content-list">
+                            <p>无</p>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <section class="settings-section">
+                <h2>分析设置</h2>
+                <div class="settings-grid">
+                    <div class="setting-item">
+                        <label for="confidenceThreshold">置信度阈值:</label>
+                        <input type="range" id="confidenceThreshold" min="50" max="95" value="70">
+                        <span id="thresholdValue">70%</span>
+                    </div>
+
+                    <div class="setting-item">
+                        <label for="frameInterval">分析帧间隔:</label>
+                        <select id="frameInterval">
+                            <option value="1">每帧</option>
+                            <option value="5">每5帧</option>
+                            <option value="10" selected>每10帧</option>
+                            <option value="30">每30帧</option>
+                        </select>
+                    </div>
+
+                    <div class="setting-item">
+                        <label for="requestTimeout">请求超时时间:</label>
+                        <select id="requestTimeout">
+                            <option value="10000">10秒</option>
+                            <option value="30000" selected>30秒 (默认)</option>
+                            <option value="60000">60秒</option>
+                            <option value="90000">90秒</option>
+                            <option value="120000">120秒</option>
+                        </select>
+                    </div>
+
+                    <div class="setting-item">
+                        <label for="maxRetries">失败重试次数:</label>
+                        <select id="maxRetries">
+                            <option value="0">不重试</option>
+                            <option value="1">1次</option>
+                            <option value="3" selected>3次 (默认)</option>
+                            <option value="5">5次</option>
+                        </select>
+                    </div>
+
+                    <div class="setting-item">
+                        <label>
+                            <input type="checkbox" id="enableCloudUpload" checked>
+                            启用可疑片段云端上传
+                        </label>
+                    </div>
+
+                    <div class="setting-item">
+                        <label>
+                            <input type="checkbox" id="useWasm" checked>
+                            使用WebAssembly加速
+                        </label>
+                    </div>
+
+                    <div class="setting-item">
+                        <label>
+                            <input type="checkbox" id="enableCache" checked>
+                            启用响应缓存 (重复查询读取本地)
+                        </label>
+                    </div>
+                </div>
+            </section>
+
+            <section class="stats-section">
+                <h2>系统统计</h2>
+                <div class="stats-grid">
+                    <div class="stat-card">
+                        <h3>本地分析</h3>
+                        <p class="stat-value" id="localAnalysisCount">0</p>
+                        <p class="stat-label">处理帧数</p>
+                    </div>
+
+                    <div class="stat-card">
+                        <h3>云端上传</h3>
+                        <p class="stat-value" id="cloudUploadCount">0</p>
+                        <p class="stat-label">可疑片段</p>
+                    </div>
+
+                    <div class="stat-card">
+                        <h3>处理速度</h3>
+                        <p class="stat-value" id="processingSpeed">0</p>
+                        <p class="stat-label">FPS</p>
+                    </div>
+
+                    <div class="stat-card">
+                        <h3>节省带宽</h3>
+                        <p class="stat-value" id="bandwidthSaved">0</p>
+                        <p class="stat-label">MB</p>
+                    </div>
+                </div>
+            </section>
+
+            <section class="logs-section">
+                <h2>上传日志</h2>
+                <div class="logs-toolbar">
+                    <button id="refreshLogs" class="btn-small">刷新日志</button>
+                    <button id="exportLogs" class="btn-small">导出日志</button>
+                    <button id="clearLogs" class="btn-small btn-danger">清空日志</button>
+                    <span class="logs-stats" id="logsStats"></span>
+                </div>
+                <div class="logs-container" id="logsContainer">
+                    <p class="logs-empty">暂无上传日志</p>
+                </div>
+            </section>
+        </main>
+
+        <footer class="footer">
+            <p>© 2026 实时视频内容审核系统 | 基于WebAssembly和边缘计算技术</p>
+        </footer>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.14.0/dist/tf.min.js"></script>
+    <script src="js/config/app-config.js"></script>
+    <script src="js/config/risk-config.js"></script>
+    <script src="js/config/error-config.js"></script>
+    <script src="js/core/upload-logger.js"></script>
+    <script src="js/core/http-client.js"></script>
+    <script src="js/core/cache-manager.js"></script>
+    <script src="js/core/auth-manager.js"></script>
+    <script src="js/core/loading-manager.js"></script>
+    <script src="js/cloud-service.js"></script>
+    <script src="js/wasm-loader.js"></script>
+    <script src="js/video-analyzer.js"></script>
+    <script src="js/main.js"></script>
+</body>
+</html>

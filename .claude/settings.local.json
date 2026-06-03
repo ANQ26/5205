@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(node -c public/js/config/app-config.js)",
+      "Bash(node -c public/js/core/upload-logger.js)",
+      "Bash(node -c public/js/core/http-client.js)",
+      "Bash(node -c public/js/core/cache-manager.js)",
+      "Bash(node -c public/js/core/auth-manager.js)"
+    ]
+  }
+}
