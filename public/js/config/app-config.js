@@ -6,26 +6,38 @@ const AppConfig = {
         retryDelay: 1000,
         retryBackoffMultiplier: 2
     },
-    
+
     cache: {
         enabled: true,
         defaultTTL: 60000,
         maxEntries: 100,
-        methods: ['GET']
+        methods: ['GET'],
+        persist: true
     },
-    
+
     rateLimit: {
         enabled: true,
         maxRequests: 10,
         windowMs: 1000,
         keyGenerator: (endpoint) => endpoint
     },
-    
+
     debounce: {
         uploadDelay: 300,
-        searchDelay: 200
+        searchDelay: 200,
+        uploadCooldown: 5000,
+        maxUploadsPerWindow: 3,
+        uploadWindowMs: 60000
     },
-    
+
+    timeout: {
+        default: 30000,
+        upload: 60000,
+        download: 45000,
+        min: 5000,
+        max: 120000
+    },
+
     mock: {
         enabled: true,
         localDomains: ['localhost', '127.0.0.1', ''],
@@ -39,7 +51,7 @@ const AppConfig = {
             low: { min: 0.3, max: 0.6 }
         }
     },
-    
+
     auth: {
         tokenKey: 'auth_token',
         refreshTokenKey: 'refresh_token',
@@ -49,7 +61,7 @@ const AppConfig = {
         autoRefresh: true,
         refreshThreshold: 300000
     },
-    
+
     endpoints: {
         upload: '/upload',
         history: '/history',
